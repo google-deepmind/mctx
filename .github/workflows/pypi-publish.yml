@@ -6,14 +6,19 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: pypi-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   deploy:
+    if: github.repository == 'google-deepmind/mctx' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
-    - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       with:
         persist-credentials: false
     - name: Set up Python
@@ -21,37 +26,145 @@ jobs:
       with:
         python-version: '3.x'
     - name: Install dependencies
+      shell: bash
       run: |
+        set -euo pipefail
         python -m pip install --upgrade pip
-        pip install setuptools wheel twine build keyring keyrings.google-artifactregistry-auth
+        pip install setuptools wheel build
     - name: Check consistency between the package version and release tag
+      shell: bash
       run: |
+        set -euo pipefail
         pip install .
-        RELEASE_VER=${GITHUB_REF#refs/*/}
-        PACKAGE_VER="v`python -c 'import mctx; print(mctx.__version__)'`"
-        if [ "$RELEASE_VER" != "$PACKAGE_VER" ]
+        RELEASE_VER="${GITHUB_REF#refs/tags/}"
+        PACKAGE_VER="v$(python -c 'import mctx; print(mctx.__version__)')"
+        if [ "${RELEASE_VER}" != "${PACKAGE_VER}" ]
         then
-          echo "package ver. ($PACKAGE_VER) != release ver. ($RELEASE_VER)"; exit 1
+          echo "package ver. (${PACKAGE_VER}) != release ver. (${RELEASE_VER})" >&2
+          exit 1
         fi
     - name: Build
+      shell: bash
       run: |
+        set -euo pipefail
+        rm -rf dist
         python -m build
+    - name: Install isolated publish tooling (before auth)
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -m venv "${RUNNER_TEMP}/eg-venv"
+        "${RUNNER_TEMP}/eg-venv/bin/pip" install --quiet --upgrade pip twine packaging
+    - name: Validate built distributions
+      id: eg_meta
+      shell: bash
+      env:
+        DIST_DIR: "dist"
+        EXPECTED_PKG: "mctx"
+      run: |
+        set -euo pipefail
+        "${RUNNER_TEMP}/eg-venv/bin/twine" check "${DIST_DIR}"/*
+        pkg_version="$("${RUNNER_TEMP}/eg-venv/bin/python" - <<'PY'
+        import glob
+        import os
+        from packaging.utils import (
+            canonicalize_name,
+            parse_sdist_filename,
+            parse_wheel_filename,
+        )
+
+        expected = canonicalize_name(os.environ["EXPECTED_PKG"])
+        files = sorted(
+            f
+            for f in glob.glob(os.path.join(os.environ["DIST_DIR"], "*"))
+            if os.path.isfile(f)
+        )
+        assert files, "No distribution files found in dist/"
+
+        names = set()
+        versions = set()
+        for fp in files:
+            bn = os.path.basename(fp)
+            if bn.endswith(".whl"):
+                name, ver, _, _ = parse_wheel_filename(bn)
+            elif bn.endswith((".tar.gz", ".zip")):
+                name, ver = parse_sdist_filename(bn)
+            else:
+                raise AssertionError(f"Unexpected artifact file: {bn}")
+            names.add(canonicalize_name(name))
+            versions.add(str(ver))
+
+        assert names == {expected}, f"Expected package {{{expected}}}, got {names}"
+        assert len(versions) == 1, f"Expected 1 package version, got {versions}"
+        pkg_version = next(iter(versions))
+
+        github_ref = os.environ["GITHUB_REF"]
+        assert github_ref.startswith("refs/tags/"), f"Unexpected ref: {github_ref}"
+        release_tag = github_ref.removeprefix("refs/tags/")
+        assert release_tag == f"v{pkg_version}", (
+            f"Built version (v{pkg_version}) != release tag ({release_tag})"
+        )
+        print(pkg_version)
+        PY
+        )"
+        echo "version=${pkg_version}" >> "${GITHUB_OUTPUT}"
     - name: Authenticate to OSS Exit Gate
       uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
       with:
-        workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
-    - name: Stage package distributions in OSS Exit Gate Artifact Registry
-      run: |
-        python -m twine upload \
-          --repository-url https://us-python.pkg.dev/oss-exit-gate-prod/mctx--pypi \
-          dist/*
-    - name: Trigger OSS Exit Gate release
+        workload_identity_provider: "projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github"
+    - name: Set up Cloud SDK
+      uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+    - name: Stage distributions and upload release manifest
+      shell: bash
       env:
+        PKG_NAME: "mctx"
+        PKG_VERSION: ${{ steps.eg_meta.outputs.version }}
+        AR_PROJECT: "oss-exit-gate-prod"
+        AR_LOCATION: "us"
+        AR_REPO: "mctx--pypi"
+        AR_REPO_URL: "https://us-python.pkg.dev/oss-exit-gate-prod/mctx--pypi/"
+        MANIFEST_BUCKET: "gs://oss-exit-gate-prod-projects-bucket/mctx/pypi/manifests"
         RUN_ID: ${{ github.run_id }}
         RUN_ATTEMPT: ${{ github.run_attempt }}
       run: |
-        MANIFEST_FILE="$(mktemp)"
-        echo '{"publish_all": true}' > "${MANIFEST_FILE}"
-        gcloud storage cp "${MANIFEST_FILE}" \
-          "gs://oss-exit-gate-prod-projects-bucket/mctx/pypi/manifests/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
-        rm -f "${MANIFEST_FILE}"
+        set -euo pipefail
+        umask 077
+        manifest="${RUNNER_TEMP}/manifest-${PKG_NAME}-${PKG_VERSION}-${RUN_ID}-${RUN_ATTEMPT}.json"
+        trap 'rm -f "${manifest}"' EXIT
+
+        # Remove a prior staged release of this exact version before re-uploading.
+        existing_pkg="$(gcloud artifacts packages list \
+          --project="${AR_PROJECT}" --location="${AR_LOCATION}" --repository="${AR_REPO}" \
+          --format=json | jq -r --arg pkg "${PKG_NAME}" \
+            '.[] | select(.name == $pkg or (.name | endswith("/packages/" + $pkg))) | .name')"
+        if [ -n "${existing_pkg}" ]; then
+          existing_ver="$(gcloud artifacts versions list \
+            --project="${AR_PROJECT}" --location="${AR_LOCATION}" --repository="${AR_REPO}" \
+            --package="${PKG_NAME}" --format=json | jq -r --arg ver "${PKG_VERSION}" \
+              '.[] | select(.name == $ver or (.name | endswith("/versions/" + $ver))) | .name')"
+          if [ -n "${existing_ver}" ]; then
+            gcloud artifacts versions delete "${PKG_VERSION}" \
+              --project="${AR_PROJECT}" --location="${AR_LOCATION}" --repository="${AR_REPO}" \
+              --package="${PKG_NAME}" --quiet
+          fi
+        fi
+
+        access_token="$(gcloud auth print-access-token)"
+        if [ -z "${access_token}" ]; then
+          echo "ERROR: failed to obtain OAuth access token from gcloud" >&2
+          exit 1
+        fi
+        echo "::add-mask::${access_token}"
+
+        TWINE_USERNAME="oauth2accesstoken" \
+        TWINE_PASSWORD="${access_token}" \
+        TWINE_NON_INTERACTIVE=1 \
+          "${RUNNER_TEMP}/eg-venv/bin/twine" upload \
+            --repository-url "${AR_REPO_URL}" \
+            dist/*
+
+        jq -n --arg name "${PKG_NAME}" --arg ver "${PKG_VERSION}" \
+          '{publish_all: false, publishing_groups: [{packages: [{name: $name, version: $ver}]}]}' \
+          > "${manifest}"
+        gcloud storage cp --if-generation-match=0 "${manifest}" \
+          "${MANIFEST_BUCKET}/manifest-${PKG_NAME}-${PKG_VERSION}-${RUN_ID}-${RUN_ATTEMPT}.json"
