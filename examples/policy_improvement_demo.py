@@ -136,9 +136,9 @@ def main(_):
     # Printing the obtained increase of the policy value.
     # The obtained increase should be non-negative.
     action_value_improvement = (
-        output.selected_action_value - output.prior_policy_action_value)
+        output.selected_action_value - output.prior_policy_action_value)  # pyrefly: ignore[unsupported-operation]
     weights_value_improvement = (
-        output.action_weights_policy_value - output.prior_policy_value)
+        output.action_weights_policy_value - output.prior_policy_value)  # pyrefly: ignore[unsupported-operation]
     print("action value improvement:         %.3f (min=%.3f)" %
           (action_value_improvement.mean(), action_value_improvement.min()))
     print("action_weights value improvement: %.3f (min=%.3f)" %
