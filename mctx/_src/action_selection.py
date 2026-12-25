@@ -205,13 +205,19 @@ def gumbel_muzero_interior_action_selection(
 def masked_argmax(
     to_argmax: chex.Array,
     invalid_actions: Optional[chex.Array]) -> chex.Array:
-  """Returns a valid action with the highest `to_argmax`."""
+  """Returns a valid action with the highest `to_argmax`.
+
+  If all valid scores are -inf, selects the first valid action.
+  If all actions are invalid, returns action 0.
+  """
   if invalid_actions is not None:
     chex.assert_equal_shape([to_argmax, invalid_actions])
     # The usage of the -inf inside the argmax does not lead to NaN.
     # Do not use -inf inside softmax, logsoftmax or cross-entropy.
     to_argmax = jnp.where(invalid_actions, -jnp.inf, to_argmax)
-  # If all actions are invalid, the argmax returns action 0.
+    all_neg_inf = jnp.all(jnp.isneginf(to_argmax), axis=-1, keepdims=True)
+    to_argmax = jnp.where(
+        all_neg_inf & jnp.logical_not(invalid_actions), 0., to_argmax)
   return jnp.argmax(to_argmax, axis=-1).astype(jnp.int32)
 
 
