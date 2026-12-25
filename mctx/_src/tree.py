@@ -101,8 +101,10 @@ class Tree(Generic[T]):
     root_indices = jnp.full((batch_size,), Tree.ROOT_INDEX)
     qvalues = self.qvalues(root_indices)
     # Extract visit counts and induced probabilities for the root nodes.
+    # Low-precision dtypes would round distinct visit counts to the same value.
+    count_dtype = jnp.promote_types(value.dtype, jnp.float32)
     # pyrefly: ignore[bad-index]
-    visit_counts = self.children_visits[:, Tree.ROOT_INDEX].astype(value.dtype)
+    visit_counts = self.children_visits[:, Tree.ROOT_INDEX].astype(count_dtype)
     total_counts = jnp.sum(visit_counts, axis=-1, keepdims=True)
     visit_probs = visit_counts / jnp.maximum(total_counts, 1)
     visit_probs = jnp.where(total_counts > 0, visit_probs, 1 / self.num_actions)

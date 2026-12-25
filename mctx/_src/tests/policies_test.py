@@ -358,6 +358,35 @@ class PoliciesTest(absltest.TestCase):
     np.testing.assert_allclose(stochastic_policy_output.action_weights,
                                policy_output.action_weights)
 
+  def test_summary_keeps_distinct_visit_counts(self):
+    # The smallest visit counts that differ by one and round to the same value.
+    for dtype, count in ((jnp.bfloat16, 256), (jnp.float16, 2048)):
+      with self.subTest(dtype=dtype.__name__):
+        zeros = jnp.zeros([1], dtype)
+        logits = jnp.zeros([1, 2], dtype)
+        tree = mctx.search(
+            params=(),
+            rng_key=jax.random.PRNGKey(0),
+            root=mctx.RootFnOutput(
+                prior_logits=logits, value=zeros, embedding=zeros),
+            recurrent_fn=lambda params, rng_key, action, embedding: (  # pylint: disable=g-long-lambda
+                mctx.RecurrentFnOutput(
+                    reward=zeros,
+                    discount=zeros,
+                    prior_logits=logits,
+                    value=zeros), embedding),
+            root_action_selection_fn=lambda rng_key, tree, node_index: 0,
+            interior_action_selection_fn=(
+                lambda rng_key, tree, node_index, depth: 0),
+            num_simulations=1)
+        visits = jnp.array([[[count, count + 1], [0, 0]]], jnp.int32)
+        summary = tree.replace(children_visits=visits).summary()
+
+        np.testing.assert_array_equal(summary.visit_counts, visits[:, 0])
+        np.testing.assert_allclose(
+            summary.visit_probs, visits[:, 0] / (2 * count + 1), rtol=1e-6)
+        self.assertEqual(summary.value.dtype, dtype)
+
 
 if __name__ == "__main__":
   absltest.main()
